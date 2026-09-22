@@ -37,8 +37,8 @@ jobs:
 
       - name: Generate SBOM and scan dependencies
         run: |
-          python main.py scan samples/vulnerable-requirements.txt \
-            --project ci-demo \
+          python main.py scan samples/critical-npm-package.json \
+            --project ci-critical-demo \
             --fail-on Critical \
             --no-nvd
 

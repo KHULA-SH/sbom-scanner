@@ -1,0 +1,7 @@
+{
+  "name": "ci-critical-demo",
+  "version": "1.0.0",
+  "dependencies": {
+    "electron": "22.3.0"
+  }
+}

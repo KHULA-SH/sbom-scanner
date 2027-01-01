@@ -90,6 +90,9 @@ scan = next(
     if s["scan_id"] == scan_id
 )
 
+if scan.get("coverage") != "osv_complete":
+    st.warning("Legacy scan: vulnerability lookup completeness was not recorded. Rescan before relying on these findings.")
+
 findings = db.get_scan_findings(scan_id)
 components = db.get_scan_components(scan_id)
 
@@ -180,8 +183,8 @@ st.divider()
 # ----------------------------------------------------------------
 
 if df.empty:
-    st.success("No known vulnerabilities in this scan.")
-    st.stop()
+    st.success("No known vulnerabilities reported in this scan.")
+    df = pd.DataFrame(columns=["severity", "risk_score", "cvss_score", "epss_score", "is_direct"])
 
 
 # Make numeric columns safe for filtering and charts.
@@ -232,16 +235,14 @@ with right:
     st.subheader("CVSS vs EPSS")
 
     st.caption(
-        "Top-right = severe AND actively exploited. "
+        "Top-right = high technical severity and estimated exploitation probability. "
         "This is the quadrant a plain CVSS-sorted list cannot show you."
     )
 
-    plot_df = df.dropna(
-        subset=["cvss_score"],
-    ).copy()
+    plot_df = df.dropna(subset=["cvss_score", "epss_score"]).copy()
 
     if "epss_score" in plot_df.columns:
-        plot_df["epss_score"] = plot_df["epss_score"].fillna(0)
+        pass  # Unknown EPSS values are excluded, not plotted as zero.
     else:
         plot_df["epss_score"] = 0
 
@@ -257,7 +258,7 @@ with right:
 
     else:
 
-        st.info("No CVSS scores are available for this scan.")
+        st.info("No findings with both CVSS and EPSS data available.")
 
 
 st.divider()
@@ -291,9 +292,7 @@ elif dep_filter == "Transitive only":
     ]
 
 
-st.caption(
-    f"{len(view)} of {len(df)} findings shown"
-)
+st.caption(f"{len(view)} of {len(df)} findings shown. Missing CVSS or EPSS uses conservative risk bounds in new scans.")
 
 
 cols = [
@@ -378,11 +377,13 @@ st.subheader(
 
 
 old_id, new_id = drift.latest_two_scans(
-    scan["project_name"],
+    scan["project_name"], selected_scan_id=scan_id,
 )
 
 
-if not old_id:
+if scan.get("coverage") != "osv_complete":
+    st.info("Drift is unavailable for legacy scans with unverified coverage.")
+elif not old_id:
 
     st.info(
         "Run a second scan of this project "
@@ -427,7 +428,7 @@ else:
 
     with d2:
 
-        st.markdown("**Resolved vulnerabilities**")
+        st.markdown("**Findings no longer reported**")
 
         if diff.get("resolved_vulns"):
 
@@ -435,12 +436,12 @@ else:
 
                 st.success(
                     f"{v.get('cve_id') or v.get('osv_id', 'Unknown')} "
-                    f"in {v.get('package_name', 'Unknown')} - resolved"
+                    f"in {v.get('package_name', 'Unknown')} - no longer reported"
                 )
 
         else:
 
-            st.info("None resolved.")
+            st.info("None removed from the findings.")
 
 
     if diff.get("version_changes"):
@@ -506,10 +507,7 @@ for col, suffix, label in (
     ),
 ):
 
-    path = os.path.join(
-        "output",
-        f"{project}-{suffix}.json",
-    )
+    path = db.artifact_path(scan_id, suffix)
 
     if os.path.exists(path):
 
@@ -524,6 +522,4 @@ for col, suffix, label in (
 
     else:
 
-        col.info(
-            f"{label} not found: {path}"
-        )
+        col.info(f"{label} not available for scan #{scan_id}. Legacy project-level exports cannot be matched reliably.")

@@ -2,6 +2,12 @@
 
 import time
 import requests
+from packaging.utils import canonicalize_name
+from packaging.version import Version, InvalidVersion
+
+
+class ScanIncomplete(RuntimeError):
+    """Required vulnerability evidence is unavailable or incomplete."""
 
 
 OSV_QUERY_URL = "https://api.osv.dev/v1/query"
@@ -124,31 +130,34 @@ def query_osv_batch(components):
         for c in components
     ]
 
-    result = _post_with_retry(
-        OSV_BATCH_URL,
-        {"queries": queries}
-    )
-
-    if not result:
-        return {}
-
-    # A result can contain next_page_token when
-    # there are many vulnerabilities.
-    # We intentionally do not paginate in this MVP.
     matches = {}
-
-    for idx, entry in enumerate(
-        result.get("results", [])
-    ):
-
-        ids = [
-            v["id"]
-            for v in entry.get("vulns", [])
-        ]
-
-        if ids:
-            matches[idx] = ids
-
+    # Bound batch size, validate response cardinality, and follow each result's pages.
+    for offset in range(0, len(queries), 100):
+        pending = [(offset + i, query, set()) for i, query in enumerate(queries[offset:offset + 100])]
+        while pending:
+            result = _post_with_retry(OSV_BATCH_URL, {"queries": [q for _, q, _ in pending]})
+            entries = result.get("results") if isinstance(result, dict) else None
+            if not isinstance(entries, list) or len(entries) != len(pending):
+                raise ScanIncomplete("OSV batch query failed or returned incomplete results")
+            next_pending = []
+            for (index, query, seen), entry in zip(pending, entries):
+                if not isinstance(entry, dict) or "error" in entry:
+                    raise ScanIncomplete("OSV returned an invalid package result")
+                vulns = entry.get("vulns", [])
+                if not isinstance(vulns, list):
+                    raise ScanIncomplete("OSV returned an invalid vulnerability list")
+                for item in vulns:
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                        raise ScanIncomplete("OSV returned an invalid vulnerability ID")
+                    ids = matches.setdefault(index, [])
+                    if item["id"] not in ids:
+                        ids.append(item["id"])
+                token = entry.get("next_page_token")
+                if token:
+                    if not isinstance(token, str) or token in seen:
+                        raise ScanIncomplete("OSV pagination repeated a token")
+                    next_pending.append((index, {**query, "page_token": token}, seen | {token}))
+            pending = next_pending
     return matches
 
 
@@ -226,36 +235,51 @@ def extract_cvss(osv_record):
     return None, None
 
 
-def extract_fix_version(osv_record, ecosystem):
-    """
-    Find the first version that fixes the vulnerability.
-    """
+def _comparable(version, ecosystem):
+    """Only compare versions we can interpret conservatively."""
+    if ecosystem == "npm":
+        import re
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ValueError("Non-stable npm version")
+        return tuple(int(part) for part in version.split("."))
+    if ecosystem == "PyPI":
+        return Version(version)
+    raise ValueError("Unsupported ecosystem")
 
-    for affected in osv_record.get(
-        "affected", []
-    ):
 
-        pkg_eco = (
-            affected
-            .get("package", {})
-            .get("ecosystem")
-        )
-
-        if pkg_eco and pkg_eco != ecosystem:
-            continue
-
-        for rng in affected.get(
-            "ranges", []
-        ):
-
-            for event in rng.get(
-                "events", []
-            ):
-
-                if "fixed" in event:
-                    return event["fixed"]
-
-    return None
+def extract_fix_version(osv_record, component):
+    """Return a fix only for this package and the applicable affected interval."""
+    ecosystem = component["ecosystem"]
+    normalize = canonicalize_name if ecosystem == "PyPI" else lambda x: x
+    candidates = set()
+    try:
+        installed = _comparable(component["version"], ecosystem)
+        for affected in osv_record.get("affected", []):
+            pkg = affected.get("package", {})
+            if pkg.get("ecosystem") != ecosystem or normalize(pkg.get("name", "")) != normalize(component["name"]):
+                continue
+            for rng in affected.get("ranges", []):
+                if rng.get("type") not in ("ECOSYSTEM", "SEMVER"):
+                    continue
+                start = None
+                active = False
+                for event in rng.get("events", []):
+                    if "introduced" in event:
+                        start = None if event["introduced"] == "0" else _comparable(event["introduced"], ecosystem)
+                        active = True
+                    elif "fixed" in event:
+                        end = _comparable(event["fixed"], ecosystem)
+                        if active and (start is None or installed >= start) and installed < end:
+                            candidates.add(event["fixed"])
+                        active = False
+                    elif "last_affected" in event or "limit" in event:
+                        active = False
+                # An open affected range makes a candidate unreliable.
+                if active and (start is None or installed >= start):
+                    return None
+    except (ValueError, TypeError, InvalidVersion):
+        return None
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def fetch_cvss_from_nvd(cve_id):
@@ -283,6 +307,7 @@ def fetch_cvss_from_nvd(cve_id):
     )
 
     for key in (
+        "cvssMetricV40",
         "cvssMetricV31",
         "cvssMetricV30",
         "cvssMetricV2"
@@ -349,8 +374,8 @@ def correlate(
 
             record = detail_cache[vuln_id]
 
-            if not record:
-                continue
+            if not isinstance(record, dict) or record.get("id") != vuln_id:
+                raise ScanIncomplete(f"OSV details unavailable or invalid for {vuln_id}")
 
             cve_id = extract_cve_id(record)
 
@@ -398,7 +423,7 @@ def correlate(
                 "fix_version": (
                     extract_fix_version(
                         record,
-                        component["ecosystem"]
+                        component
                     )
                 ),
             })

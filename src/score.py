@@ -1,6 +1,7 @@
 """EPSS enrichment and custom risk-scoring engine."""
 
 import requests
+import math
 
 
 # ============================================================
@@ -28,11 +29,11 @@ DEPTH_TRANSITIVE = 40.0
 
 
 # ============================================================
-# Defaults when data is missing
+# Conservative upper bounds when data is missing; raw scores remain NULL.
 # ============================================================
 
-DEFAULT_CVSS = 5.0
-DEFAULT_EPSS = 0.0
+DEFAULT_CVSS = 10.0
+DEFAULT_EPSS = 1.0
 
 
 # ============================================================
@@ -65,11 +66,7 @@ def fetch_epss_scores(cve_ids, batch_size=80):
     scores = {}
 
     # Only real CVE identifiers can be queried here.
-    real_cves = [
-        cve
-        for cve in cve_ids
-        if cve and cve.startswith("CVE-")
-    ]
+    real_cves = sorted({cve for cve in cve_ids if cve and cve.startswith("CVE-")})
 
     for i in range(0, len(real_cves), batch_size):
 
@@ -90,7 +87,9 @@ def fetch_epss_scores(cve_ids, batch_size=80):
             data = response.json()
 
             for item in data.get("data", []):
-                scores[item["cve"]] = float(item["epss"])
+                value = float(item["epss"])
+                if math.isfinite(value) and 0 <= value <= 1:
+                    scores[item["cve"]] = value
 
         except (
             requests.RequestException,

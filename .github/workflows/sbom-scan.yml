@@ -2,51 +2,39 @@ name: SBOM Security Gate
 
 on:
   push:
-    branches: [main, develop]
-
+    branches: [main, develop, 'feature/sbom-scanner-v2']
   pull_request:
     branches: [main]
-
   workflow_dispatch:
 
+permissions:
+  contents: read
 
 jobs:
-
   dependency-scan:
-
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
     steps:
-
       - name: Check out code
         uses: actions/checkout@v4
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
-
+          cache: pip
       - name: Install scanner dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
-      - name: Run unit tests
+      - name: Run unit and regression tests
         run: pytest -q
-
-      - name: Generate SBOM and scan dependencies
-        run: |
-          python main.py scan samples/vulnerable-requirements.txt \
-            --project ci-demo \
-            --fail-on Critical \
-            --no-nvd
-
+      - name: Scan actual scanner dependencies
+        run: python main.py scan requirements.txt --project sbom-scanner --fail-on Critical --no-nvd
       - name: Upload SBOM and VEX artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sbom-reports
           path: output/
+          if-no-files-found: warn
           retention-days: 30
-

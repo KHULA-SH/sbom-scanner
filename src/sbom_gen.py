@@ -1,280 +1,145 @@
-"""Manifest parsing and CycloneDX 1.5 SBOM generation."""
-
+"""Strict manifest parsing and CycloneDX 1.5 SBOM generation."""
 import json
 import os
 import re
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import quote
+from packaging.requirements import Requirement, InvalidRequirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version, InvalidVersion
 
-
-# OSV.dev ecosystem identifiers (case matters)
 ECOSYSTEM_PYPI = "PyPI"
 ECOSYSTEM_NPM = "npm"
+# Exact npm releases only: a range lower bound is not an installed version.
+NPM_VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
+
+
+def component(name, version, ecosystem, direct=True):
+    if ecosystem == ECOSYSTEM_PYPI:
+        name = canonicalize_name(name)
+    purl = f"pkg:{ecosystem.lower()}/{quote(name, safe='/')}@{quote(version, safe='.')}"
+    return {"name": name, "version": version, "ecosystem": ecosystem,
+            "purl": purl, "is_direct": direct}
+
+
+def unique_components(components):
+    result = {}
+    for c in components:
+        if c["purl"] in result:
+            result[c["purl"]]["is_direct"] |= c["is_direct"]
+        else:
+            result[c["purl"]] = c
+    return list(result.values())
 
 
 def parse_requirements_txt(path):
-    """
-    Parse a pip requirements.txt into component dictionaries.
-
-    Handles:
-    - pinned versions: pkg==1.0
-    - comments
-    - blank lines
-    - environment markers
-    - extras
-
-    Unpinned entries are skipped because we need a concrete
-    version to query vulnerability databases.
-    """
-
     components = []
-
-    with open(path, "r", encoding="utf-8") as fh:
-
-        for raw in fh:
-
-            line = raw.strip()
-
-            # Ignore blank lines, comments and options
-            if not line or line.startswith("#") or line.startswith("-"):
+    # BOM is accepted; comments are removed only when separated by whitespace.
+    with open(path, encoding="utf-8-sig") as fh:
+        for number, raw in enumerate(fh, 1):
+            line = re.split(r"\s+#", raw.strip(), maxsplit=1)[0].strip()
+            if not line or line.startswith("#"):
                 continue
-
-            # Remove environment markers
-            line = line.split(";")[0].strip()
-
-            match = re.match(
-                r"^([A-Za-z0-9._-]+)\s*(\[[^\]]+\])?\s*==\s*([^\s]+)$",
-                line
-            )
-
-            if not match:
-                print(f"  [skip] unpinned or unsupported: {line}")
-                continue
-
-            name, _extras, version = match.groups()
-
-            name = name.lower()
-
-            components.append({
-                "name": name,
-                "version": version,
-                "ecosystem": ECOSYSTEM_PYPI,
-                "purl": f"pkg:pypi/{name}@{version}",
-                "is_direct": True,
-            })
-
-    return components
+            try:
+                req = Requirement(line)
+                specs = list(req.specifier)
+                if req.url or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
+                    raise ValueError("requires an exact version")
+                version = specs[0].version
+                Version(version)
+            except (InvalidRequirement, InvalidVersion, ValueError) as exc:
+                raise ValueError(f"{path}:{number}: unsupported or unpinned requirement; provide a fully pinned manifest") from exc
+            # Include all marker variants conservatively rather than infer the target environment.
+            components.append(component(req.name, version, ECOSYSTEM_PYPI))
+    return unique_components(components)
 
 
-def parse_package_json(path):
-    """
-    Parse npm package.json dependencies and devDependencies.
-    """
-
-    with open(path, "r", encoding="utf-8") as fh:
+def _read_json(path):
+    with open(path, encoding="utf-8-sig") as fh:
         data = json.load(fh)
-
-    components = []
-
-    for section, direct in (
-        ("dependencies", True),
-        ("devDependencies", True)
-    ):
-
-        for name, spec in data.get(section, {}).items():
-
-            version = _clean_npm_version(spec)
-
-            if not version:
-                print(
-                    f"  [skip] unresolvable npm range: "
-                    f"{name} {spec}"
-                )
-                continue
-
-            components.append({
-                "name": name,
-                "version": version,
-                "ecosystem": ECOSYSTEM_NPM,
-                "purl": f"pkg:npm/{name}@{version}",
-                "is_direct": direct,
-            })
-
-    return components
-
-
-def parse_package_lock_json(path):
-    """
-    Parse package-lock.json.
-
-    This is where transitive dependencies appear.
-
-    lockfileVersion 2/3 store packages under "packages",
-    for example:
-
-        node_modules/lodash
-
-    Direct dependencies are determined from the root package.json
-    dependency list stored in packages[""].
-    """
-
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-
-    direct_names = set(
-        data.get("packages", {})
-        .get("", {})
-        .get("dependencies", {})
-    )
-
-    components = []
-
-    for pkg_path, meta in data.get("packages", {}).items():
-
-        if not pkg_path or "version" not in meta:
-            continue
-
-        name = pkg_path.split("node_modules/")[-1]
-
-        components.append({
-            "name": name,
-            "version": meta["version"],
-            "ecosystem": ECOSYSTEM_NPM,
-            "purl": f"pkg:npm/{name}@{meta['version']}",
-            "is_direct": name in direct_names,
-        })
-
-    return components
+    if not isinstance(data, dict):
+        raise ValueError("Manifest must be a JSON object")
+    return data
 
 
 def _clean_npm_version(spec):
-    """
-    Convert common npm version specifications into a concrete version.
+    if isinstance(spec, str) and NPM_VERSION.fullmatch(spec):
+        return spec
+    return None
 
-    Examples:
-        ^4.17.15  -> 4.17.15
-        ~1.2.0    -> 1.2.0
-        >=2.0.0   -> 2.0.0
 
-    Returns None when the version cannot be resolved safely.
-    """
+def parse_package_json(path):
+    data = _read_json(path)
+    components = []
+    for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        dependencies = data.get(section, {})
+        if not isinstance(dependencies, dict):
+            raise ValueError(f"Invalid npm {section}")
+        for name, spec in dependencies.items():
+            version = _clean_npm_version(spec)
+            if version is None:
+                raise ValueError(f"{name}: non-exact npm version {spec!r}; scan package-lock.json instead")
+            components.append(component(name, version, ECOSYSTEM_NPM))
+    return unique_components(components)
 
-    if not isinstance(spec, str):
-        return None
 
-    cleaned = spec.lstrip("^~>=<v ").strip()
-
-    return (
-        cleaned
-        if re.match(r"^\d+\.\d+", cleaned)
-        else None
-    )
+def parse_package_lock_json(path):
+    data = _read_json(path)
+    packages = data.get("packages")
+    if data.get("lockfileVersion") not in (2, 3) or not isinstance(packages, dict) or "" not in packages:
+        raise ValueError("Only npm package-lock versions 2 and 3 are supported")
+    root = packages[""]
+    direct_names = set()
+    for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        direct_names.update(root.get(section, {}))
+    components = []
+    for pkg_path, meta in packages.items():
+        if not pkg_path:
+            continue
+        if not isinstance(meta, dict) or not pkg_path.startswith("node_modules/") or meta.get("link"):
+            raise ValueError(f"Unsupported workspace/link entry: {pkg_path}")
+        version = _clean_npm_version(meta.get("version"))
+        if version is None:
+            raise ValueError(f"Unresolved lockfile package: {pkg_path}")
+        name = pkg_path.split("node_modules/")[-1]
+        direct = pkg_path == f"node_modules/{name}" and name in direct_names
+        # An alias must not be mistaken for the package it points to.
+        actual_name = meta.get("name", name)
+        components.append(component(actual_name, version, ECOSYSTEM_NPM, direct))
+    return unique_components(components)
 
 
 def detect_and_parse(path):
-    """
-    Select the appropriate parser based on the filename.
-    """
-
     filename = os.path.basename(path).lower()
-
-    if filename == "requirements.txt" or filename.endswith(
-        "requirements.txt"
-    ):
+    if filename.endswith("requirements.txt"):
         return parse_requirements_txt(path)
-
     if filename == "package-lock.json":
         return parse_package_lock_json(path)
-
     if filename.endswith("package.json"):
         return parse_package_json(path)
-
-    raise ValueError(
-        f"Unsupported manifest type: {filename}"
-    )
+    raise ValueError(f"Unsupported manifest type: {filename}")
 
 
 def build_cyclonedx(components, project_name):
-    """
-    Produce a CycloneDX 1.5 SBOM document as a Python dictionary.
-    """
-
     return {
-        "bomFormat": "CycloneDX",
-        "specVersion": "1.5",
-        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
-        "version": 1,
-
+        "bomFormat": "CycloneDX", "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}", "version": 1,
         "metadata": {
-            "timestamp": datetime.now(
-                timezone.utc
-            ).isoformat(timespec="seconds"),
-
-            "tools": [
-                {
-                    "vendor": "ENSIASD",
-                    "name": "sbom-scanner",
-                    "version": "1.0.0",
-                }
-            ],
-
-            "component": {
-                "type": "application",
-                "name": project_name,
-                "version": "1.0.0",
-                "bom-ref": f"app-{project_name}",
-            },
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "tools": [{"vendor": "ENSIASD", "name": "sbom-scanner", "version": "1.0.0"}],
+            "component": {"type": "application", "name": project_name,
+                          "bom-ref": f"app-{project_name}"},
         },
-
-        "components": [
-            {
-                "type": "library",
-
-                "bom-ref": c["purl"],
-
-                "name": c["name"],
-
-                "version": c["version"],
-
-                "purl": c["purl"],
-
-                "scope": "required",
-
-                "properties": [
-                    {
-                        "name": "scanner:is_direct",
-                        "value": str(
-                            c.get("is_direct", True)
-                        ),
-                    }
-                ],
-            }
-
-            for c in components
-        ],
+        "components": [{"type": "library", "bom-ref": c["purl"], "name": c["name"],
+                        "version": c["version"], "purl": c["purl"],
+                        "properties": [{"name": "scanner:is_direct", "value": str(c["is_direct"]).lower()}]}
+                       for c in components],
     }
 
 
 def write_sbom(sbom, out_path):
-    """
-    Write the SBOM dictionary to a JSON file.
-    """
-
-    os.makedirs(
-        os.path.dirname(out_path),
-        exist_ok=True
-    )
-
-    with open(
-        out_path,
-        "w",
-        encoding="utf-8"
-    ) as fh:
-
-        json.dump(
-            sbom,
-            fh,
-            indent=2
-        )
-
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(sbom, fh, indent=2)
     return out_path

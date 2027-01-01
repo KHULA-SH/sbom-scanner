@@ -2,7 +2,8 @@
 
 import sqlite3
 import os
-from datetime import datetime
+from datetime import datetime, timezone
+from contextlib import contextmanager
 
 
 DB_PATH = os.path.join(
@@ -20,7 +21,8 @@ CREATE TABLE IF NOT EXISTS scans (
     scan_date TEXT NOT NULL,
     ecosystem TEXT,
     total_components INTEGER DEFAULT 0,
-    total_vulns INTEGER DEFAULT 0
+    total_vulns INTEGER DEFAULT 0,
+    coverage TEXT NOT NULL DEFAULT 'legacy_unverified'
 );
 
 CREATE TABLE IF NOT EXISTS components (
@@ -58,6 +60,7 @@ ON vulnerabilities(component_id);
 """
 
 
+@contextmanager
 def get_connection():
     """Open a connection with row access by column name."""
 
@@ -69,7 +72,11 @@ def get_connection():
 
     conn.execute("PRAGMA foreign_keys = ON")
 
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -77,6 +84,8 @@ def init_db():
 
     with get_connection() as conn:
         conn.executescript(SCHEMA)
+        if "coverage" not in {row["name"] for row in conn.execute("PRAGMA table_info(scans)")}:
+            conn.execute("ALTER TABLE scans ADD COLUMN coverage TEXT NOT NULL DEFAULT 'legacy_unverified'")
 
 
 def create_scan(project_name, ecosystem):
@@ -91,7 +100,7 @@ def create_scan(project_name, ecosystem):
             """,
             (
                 project_name,
-                datetime.utcnow().isoformat(timespec="seconds"),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 ecosystem,
             ),
         )
@@ -193,11 +202,14 @@ def get_scan_findings(scan_id):
                 c.version,
                 c.ecosystem,
                 c.is_direct,
+                c.purl,
+                c.component_id,
                 v.vuln_id,
                 v.cve_id,
                 v.osv_id,
                 v.summary,
                 v.cvss_score,
+                v.cvss_vector,
                 v.epss_score,
                 v.severity,
                 v.fix_version,
@@ -261,3 +273,38 @@ def list_scans(project_name=None):
             ).fetchall()
 
         return [dict(r) for r in rows]
+def save_scan(project_name, ecosystem, components, findings):
+    """Persist a complete scan atomically, preserving package/version identity."""
+    if len(components) != len(findings):
+        raise ValueError("Incomplete findings list")
+    with get_connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO scans (project_name, scan_date, ecosystem, total_components, total_vulns, coverage) VALUES (?, ?, ?, ?, ?, 'osv_complete')",
+            (project_name, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             ecosystem, len(components), sum(len(items) for items in findings)),
+        )
+        scan_id = cur.lastrowid
+        for c, items in zip(components, findings):
+            cur = conn.execute(
+                "INSERT INTO components (scan_id, package_name, version, ecosystem, purl, is_direct) VALUES (?, ?, ?, ?, ?, ?)",
+                (scan_id, c["name"], c["version"], c["ecosystem"], c["purl"], int(c["is_direct"])),
+            )
+            component_id = cur.lastrowid
+            for v in items:
+                conn.execute(
+                    """INSERT INTO vulnerabilities
+                       (component_id, cve_id, osv_id, summary, cvss_score, cvss_vector,
+                        epss_score, severity, fix_version, risk_score, vex_status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (component_id, v["cve_id"], v.get("osv_id"), v.get("summary"),
+                     v.get("cvss_score"), v.get("cvss_vector"), v.get("epss_score"),
+                     v["severity"], v.get("fix_version"), v["risk_score"], "under_investigation"),
+                )
+        return scan_id
+
+
+def artifact_path(scan_id, kind):
+    """Artifacts belong to a specific scan, never to a mutable project name."""
+    if kind not in ("sbom", "vex"):
+        raise ValueError("Unknown artifact kind")
+    return os.path.join("output", f"scan-{int(scan_id)}-{kind}.json")

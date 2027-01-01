@@ -32,9 +32,7 @@ def cmd_scan(args):
     components = sbom_gen.detect_and_parse(args.manifest)
 
     if not components:
-        print("No components found - check the manifest format.")
-        return 0
-
+        raise ValueError("No components found; cannot establish scan coverage.")
     print(f"    {len(components)} components found")
 
     ecosystem = components[0]["ecosystem"]
@@ -55,13 +53,6 @@ def cmd_scan(args):
         project
     )
 
-    sbom_path = sbom_gen.write_sbom(
-        sbom,
-        f"output/{project}-sbom.json"
-    )
-
-    print(f"    wrote {sbom_path}")
-
     print("[3/5] correlating vulnerabilities")
 
     findings = correlate.correlate(
@@ -78,45 +69,11 @@ def cmd_scan(args):
 
     print("[5/5] persisting to database")
 
-    scan_id = db.create_scan(
-        project,
-        ecosystem
-    )
-
-    for comp, flist in zip(components, findings):
-
-        component_id = db.insert_component(
-            scan_id,
-            comp
-        )
-
-        for vuln in flist:
-            db.insert_vulnerability(
-                component_id,
-                vuln
-            )
-
-    db.update_scan_totals(scan_id)
-
-    # Apply scoring + VEX status to stored rows
-    _finalize_scan(
-        scan_id,
-        findings,
-        components
-    )
-
+    scan_id = db.save_scan(project, ecosystem, components, findings)
     rows = db.get_scan_findings(scan_id)
-
-    vex_doc = vex.build_vex_document(
-        rows,
-        project
-    )
-
-    vex_path = vex.write_vex(
-        vex_doc,
-        f"output/{project}-vex.json"
-    )
-
+    sbom_path = sbom_gen.write_sbom(sbom, db.artifact_path(scan_id, "sbom"))
+    vex_doc = vex.build_vex_document(rows, project, components)
+    vex_path = vex.write_vex(vex_doc, db.artifact_path(scan_id, "vex"))
     _print_summary(
         scan_id,
         rows,
@@ -128,54 +85,6 @@ def cmd_scan(args):
         rows,
         args.fail_on
     )
-
-
-def _finalize_scan(
-    scan_id,
-    findings,
-    components
-):
-    """Write computed scores and VEX statuses back to the database."""
-
-    with db.get_connection() as conn:
-
-        for comp, flist in zip(
-            components,
-            findings
-        ):
-
-            for v in flist:
-
-                status = vex.determine_vex_status(
-                    comp["version"],
-                    v.get("fix_version")
-                )
-
-                conn.execute(
-                    """
-                    UPDATE vulnerabilities
-                    SET epss_score = ?,
-                        risk_score = ?,
-                        severity = ?,
-                        vex_status = ?
-                    WHERE cve_id = ?
-                    AND component_id IN (
-                        SELECT component_id
-                        FROM components
-                        WHERE scan_id = ?
-                        AND package_name = ?
-                    )
-                    """,
-                    (
-                        v.get("epss_score"),
-                        v.get("risk_score"),
-                        v.get("severity"),
-                        status,
-                        v.get("cve_id"),
-                        scan_id,
-                        comp["name"],
-                    )
-                )
 
 
 def _print_summary(
@@ -201,6 +110,9 @@ def _print_summary(
     print("=" * 62)
 
     print(f" Vulnerabilities : {len(rows)}")
+    unknown = sum(r["cvss_score"] is None or r["epss_score"] is None for r in rows)
+    if unknown:
+        print(f" {unknown} finding(s) have missing enrichment; conservative risk bounds used.")
 
     print(
         f" Critical {counts['Critical']:<4} "
@@ -314,7 +226,7 @@ def cmd_drift(args):
     for v in diff["resolved_vulns"][:10]:
 
         print(
-            f" FIXED {v['severity']:<9} "
+            f" NO LONGER REPORTED {v['severity']:<9} "
             f"{v['cve_id']:<18} "
             f"{v['package_name']}"
         )
@@ -416,10 +328,13 @@ def main():
 
     args = parser.parse_args()
 
-    sys.exit(
-        args.func(args)
-    )
+    try:
+        db.init_db()
+        return args.func(args)
+    except (correlate.ScanIncomplete, ValueError, OSError) as exc:
+        print(f"SCAN ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
